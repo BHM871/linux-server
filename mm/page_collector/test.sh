@@ -29,14 +29,11 @@ NOTIFIER=""
 
 function save_logs() {
 	local path="$1"
-	local timers="$2"
 
-	if [[ "$path" != "normal" ]]; then
+	if [[ "$path" != "normal" && -f "/tmp/page_window_rate_events.bin" ]]; then
 		python ./events_converter.py
 		mv "page_events.csv" "$DATADIR/$path/events.csv"
 	fi
-
-	echo "$timers" >>"$DATADIR/$path/bench_logs.log"
 }
 
 function vm_value() {
@@ -117,11 +114,12 @@ function run_patterns() {
 
 function run_bench() {
 	local name="$1"
+	local dir="$DATADIR/$name"
 
-	rm -rf "$DATADIR/$name"
-	mkdir -p "$DATADIR/$name"
+	rm -rf "$dir"
+	mkdir -p "$dir"
 
-	[[ -f "/proc/$PROCFILE" ]] && cat "/proc/$PROCFILE" >"$DATADIR/$name/$name.proc_before"
+	[[ -f "/proc/$PROCFILE" ]] && cat "/proc/$PROCFILE" >"$dir/$name.proc_before"
 
 	local maj0 min0
 	maj0=$(vm_value pgmajfault)
@@ -134,15 +132,15 @@ function run_bench() {
 	if [[ "$WORKLOAD" -eq 0 ]]; then
 		[[ $DROP_CACHES -eq 1 ]] && sync && echo 3>"/proc/sys/vm/drop_caches"
 
-		sudo ./run_all_benchmarks.sh >"../$DATADIR/$name/bench_logs.log" &
+		sudo ./run_all_benchmarks.sh >"../$dir/bench_logs.log" &
 		test_pid=$!
 	else
-		run_patterns "../$DATADIR/$name" &
+		run_patterns "../$dir" &
 		test_pid=$!
 	fi
 	cd ".."
 
-	collect_mm "$DATADIR/$name" &
+	collect_mm "$dir" &
 	collector_pid=$!
 
 	wait "$test_pid"
@@ -154,14 +152,14 @@ function run_bench() {
 	maj1=$(vm_value pgmajfault)
 	min1=$(vm_value pgfault)
 
-	[[ -f "/proc/$PROCFILE" ]] && cat "/proc/$PROCFILE" >"$DATADIR/$name/$name.proc_after"
-
 	{
 		echo "pgmajfault $((maj1 - maj0))"
 		echo "pgfault $((min1 - min0))"
-	} >"$DATADIR/$name/fault.vm"
+	} >"$dir/fault.vm"
 
-	echo "# timers start: $start end: $end duration: $((end - start))"
+	[[ -f "/proc/$PROCFILE" ]] && cat "/proc/$PROCFILE" >"$dir/$name.proc_after"
+
+	echo "# timers start: $start end: $end duration: $((end - start))" >>"$dir/bench_logs.log"
 }
 
 function run_test() {
@@ -186,8 +184,6 @@ function run_test() {
 
 	echo "[...] Starting benchmark '$data_name' at $(date '+%Hh %Mm %Ss %Nns')"
 	run_bench "$data_name"
-	timer=""
-	# timer=$(run_bench "$data_name")
 
 	[[ -f "/proc/$PROCFILE" ]] && cat "/proc/$PROCFILE" >"$DATADIR/$data_name/final.proc"
 
@@ -197,7 +193,7 @@ function run_test() {
 	fi
 
 	echo "[...] Saving logs"
-	save_logs "$data_name" "$timer"
+	save_logs "$data_name"
 
 	echo "[✓] $executionº test finished"
 
