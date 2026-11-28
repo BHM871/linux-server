@@ -94,6 +94,35 @@ MODULE_PARM_DESC(
 	exit_sweep_ms,
 	"Period of the dead-process sweep in ms, 0 disables it (default 5000)");
 
+/* garbage collector: periodic run (ms), 0 disables the periodic
+* run (the memory trigger still works) */
+static unsigned int gc_interval_ms = 5000;
+module_param(gc_interval_ms, uint, 0644);
+MODULE_PARM_DESC(gc_interval_ms,
+		 "Garbage collector period in ms, 0 disables it (default 5000)");
+
+/* allocated_bytes limit that triggers the GC (0 = auto: bytes
+* allocated at init + 16 MiB) */
+static unsigned long gc_limit_bytes = 0;
+module_param(gc_limit_bytes, ulong, 0644);
+MODULE_PARM_DESC(
+	gc_limit_bytes,
+	"allocated_bytes that triggers the GC, 0 = init baseline + 16MiB (default 0)");
+
+/* minimum gap between two GC runs (protects against loops when
+* nothing can be removed) */
+static unsigned int gc_min_gap_ms = 1000;
+module_param(gc_min_gap_ms, uint, 0644);
+MODULE_PARM_DESC(gc_min_gap_ms,
+		 "Minimum gap between GC runs in ms (default 1000)");
+
+/* processes/segments not updated for this long are removed */
+static unsigned int gc_stale_ms = 1000;
+module_param(gc_stale_ms, uint, 0644);
+MODULE_PARM_DESC(
+	gc_stale_ms,
+	"Entries not updated for this long (ms) are removed (default 1000)");
+
 // ----------------- constants & helpers -----------------
 
 // module
@@ -122,6 +151,10 @@ static struct proc_dir_entry *proc_entry = NULL;
 
 /* max tgids purged in a single pass over the tables */
 #define PURGE_BATCH 64
+
+// extra bytes above the init baseline used when gc_limit_bytes=0
+/* generic: garbage collector marging */
+#define GC_AUTO_MARGIN (16UL * 1024 * 1024)
 
 // ----------------- enums & structs -----------------
 
@@ -313,11 +346,22 @@ static atomic64_t stat_purged_segments = ATOMIC64_INIT(0);
 static atomic64_t stat_purged_processors = ATOMIC64_INIT(0);
 static atomic64_t stat_purged_events = ATOMIC64_INIT(0);
 
+// garbage collector state and stats
+static bool gc_ready = false; // true only while pw_wq accepts GC work
+static unsigned long gc_limit_eff = ULONG_MAX; // effective limit in bytes
+static atomic64_t gc_last_ns = ATOMIC64_INIT(0); // coarse clock
+static atomic_t gc_pressure = ATOMIC_INIT(0); // set by the memory trigger
+static atomic64_t stat_gc_runs = ATOMIC64_INIT(0);
+static atomic64_t stat_gc_pairs_removed = ATOMIC64_INIT(0);
+static atomic64_t stat_gc_processors_removed = ATOMIC64_INIT(0);
+static atomic64_t stat_gc_segments_removed = ATOMIC64_INIT(0);
+static atomic64_t stat_gc_last_us = ATOMIC64_INIT(0);
+
 // workqueue for processing window
 static struct workqueue_struct *pw_wq;
-// exit work (grace period after do_exit) and periodic sweep
 static struct delayed_work process_work_exit;
 static struct delayed_work process_work_sweep;
+static struct delayed_work process_work_gc;
 static struct delayed_work process_work_events_delayed;
 static struct work_struct process_work_events_filled;
 static struct work_struct process_work_segments;
@@ -332,6 +376,36 @@ static loff_t events_file_pos;
 static unsigned long *anchor_filter = NULL;
 
 // ----------------- utils -----------------
+
+// garbage collector
+
+/*
+* utils: ask the GC to run now.
+* Safe in atomic context (kprobe, locks held): only touches atomics and
+* mod_delayed_work. Throttled by gc_min_gap_ms so that it cannot loop when
+* the GC has nothing to remove.
+*/
+static void gc_request(void)
+{
+	u64 now, last;
+
+	if (!READ_ONCE(gc_ready) || !pw_wq)
+		return;
+
+	now = ktime_get_coarse_ns();
+	last = atomic64_read(&gc_last_ns);
+
+	if (now > last &&
+	    now - last < (u64)READ_ONCE(gc_min_gap_ms) * NSEC_PER_MSEC)
+		return;
+
+	// only one caller wins the right to request
+	if (atomic64_cmpxchg(&gc_last_ns, last, now) != last)
+		return;
+
+	atomic_set(&gc_pressure, 1);
+	mod_delayed_work(pw_wq, &process_work_gc, 0);
+}
 
 // allocation & deallocation
 
@@ -353,6 +427,10 @@ static void *tracked_alloc(size_t size, gfp_t flags)
 
 	atomic_long_add(size, &allocated_bytes);
 	atomic_long_inc(&allocated_count);
+
+	// memory trigger of the garbage collector
+	if (atomic64_read(&allocated_bytes) >= READ_ONCE(gc_limit_eff))
+		gc_request();
 
 	return header + 1;
 }
@@ -1692,6 +1770,194 @@ static void process_exit_sweep(struct work_struct *work)
 				   msecs_to_jiffies(exit_sweep_ms));
 }
 
+// ---------------- garbage collector ----------------
+
+/* gc: true when an entry last touched at 'last' is older than 'stale' ns.
+* The coarse clock can be updated by another cpu after 'now' was read, so
+* last > now must not underflow. */
+static inline bool gc_is_stale(u64 now, u64 last, u64 stale)
+{
+	return now > last && now - last > stale;
+}
+
+/*
+* gc: pair_table. Removes count <= ((100 - p) * max_count) / 100.
+* It is the complement of process_segments, which only uses
+* count >= max_count * p / 100.
+*/
+static void gc_pair_table(bool pressure)
+{
+	struct pair_entry *entry;
+	struct hlist_node *tmp;
+	unsigned int bkt, p;
+	u64 max_count = 0, limit, removed = 0;
+
+	if (!pairs_locks)
+		return;
+
+	// segments_percentil is 0644 and only validated at init: clamp here
+	p = READ_ONCE(segments_percentil);
+	p = clamp(p, 10u, 99u);
+
+	// pass A: find max_count
+	for (bkt = 0; bkt < HASH_SIZE(pair_table); bkt++) {
+		unsigned int li = lock_index_for_bucket(bkt);
+
+		spin_lock(&pairs_locks[li]);
+		hlist_for_each_entry(entry, &pair_table[bkt], node) {
+			u64 c = atomic64_read(&entry->count);
+
+			if (c > max_count)
+				max_count = c;
+		}
+		spin_unlock(&pairs_locks[li]);
+
+		if (!(bkt & 63))
+			cond_resched();
+	}
+
+	limit = ((u64)(100 - p) * max_count) / 100;
+
+	if (pressure && !limit)
+		limit = 1;
+
+	// counts start at 1, so a zero limit can not match anything
+	if (!limit)
+		return;
+
+	// pass B: remove
+	for (bkt = 0; bkt < HASH_SIZE(pair_table); bkt++) {
+		unsigned int li = lock_index_for_bucket(bkt);
+
+		spin_lock(&pairs_locks[li]);
+		hlist_for_each_entry_safe(entry, tmp, &pair_table[bkt], node) {
+			if ((u64)atomic64_read(&entry->count) > limit)
+				continue;
+
+			hash_del(&entry->node);
+			deallocation(entry);
+			atomic64_dec(&stat_pairs_live);
+			removed++;
+		}
+		spin_unlock(&pairs_locks[li]);
+
+		if (!(bkt & 63))
+			cond_resched();
+	}
+
+	atomic64_add(removed, &stat_gc_pairs_removed);
+}
+
+/* gc: processors_table. Removes entries not updated for gc_stale_ms */
+static void gc_processors_table(u64 now, u64 stale)
+{
+	struct processor_count *entry;
+	struct hlist_node *tmp;
+	unsigned long flags;
+	unsigned int bkt;
+	u64 removed = 0;
+
+	if (is_not_active(PROCESS_COUNT) || !processors_locks)
+		return;
+
+	for (bkt = 0; bkt < HASH_SIZE(processors_table); bkt++) {
+		unsigned int li = lock_index_for_bucket(bkt);
+
+		// the kprobe updates this table with irqs off
+		spin_lock_irqsave(&processors_locks[li], flags);
+		hlist_for_each_entry_safe(entry, tmp, &processors_table[bkt],
+					  node) {
+			if (!gc_is_stale(now, entry->last_update_ns, stale))
+				continue;
+
+			hash_del(&entry->node);
+			deallocation(entry);
+			atomic64_dec(&stat_processors_live);
+			removed++;
+		}
+		spin_unlock_irqrestore(&processors_locks[li], flags);
+
+		if (!(bkt & 63))
+			cond_resched();
+	}
+
+	atomic64_add(removed, &stat_gc_processors_removed);
+}
+
+/* gc: segments_table. Removes segments not updated for gc_stale_ms.
+* Being loaded or not is NOT a criterion (it would kill every stable segment
+* one cycle after its load). */
+static void gc_segments_table(u64 now, u64 stale)
+{
+	struct segment_pages *entry;
+	struct hlist_node *tmp;
+	unsigned int bkt;
+	u64 removed = 0;
+
+	if (is_not_active(SEGMENT_COUNT) || !segments_locks)
+		return;
+
+	for (bkt = 0; bkt < HASH_SIZE(segments_table); bkt++) {
+		unsigned int li = lock_index_for_bucket(bkt);
+
+		spin_lock(&segments_locks[li]);
+		hlist_for_each_entry_safe(entry, tmp, &segments_table[bkt],
+					  node) {
+			if (!gc_is_stale(now, entry->last_update_ns, stale))
+				continue;
+
+			// keeps stat_segments_loaded coherent
+			mark_segment_as(entry, false);
+
+			hash_del(&entry->node);
+			deallocation(entry->pages);
+			deallocation(entry);
+			atomic64_dec(&stat_segments_live);
+			removed++;
+		}
+		spin_unlock(&segments_locks[li]);
+
+		if (!(bkt & 63))
+			cond_resched();
+	}
+
+	atomic64_add(removed, &stat_gc_segments_removed);
+}
+
+/* gc: schedule the next periodic run */
+static void gc_rearm(void)
+{
+	unsigned int interval = READ_ONCE(gc_interval_ms);
+
+	if (pw_wq && READ_ONCE(gc_ready) && interval)
+		queue_delayed_work(pw_wq, &process_work_gc,
+				   msecs_to_jiffies(interval));
+}
+
+/* gc: worker, runs periodically or when allocated_bytes exceeds the limit */
+static void process_gc(struct work_struct *work)
+{
+	u64 start = ktime_get_ns();
+	u64 stale = (u64)READ_ONCE(gc_stale_ms) * NSEC_PER_MSEC;
+	u64 now;
+
+	gc_pair_table(atomic_xchg(&gc_pressure, 0) != 0);
+
+	// read the clock after the (possibly long) pair pass
+	now = ktime_get_coarse_ns();
+	gc_processors_table(now, stale);
+	gc_segments_table(now, stale);
+
+	atomic64_inc(&stat_gc_runs);
+	atomic64_set(&stat_gc_last_us, div_u64(ktime_get_ns() - start, 1000));
+	atomic64_set(&gc_last_ns, ktime_get_coarse_ns());
+
+	pr_debug("%s: gc done (allocated_bytes=%lu)\n", MODULE_NAME,
+		 (unsigned long)atomic_long_read(&allocated_bytes));
+
+	gc_rearm();
+}
+
 // ---------------- handles ----------------
 
 /* handles: function to initialize events registration */
@@ -2027,6 +2293,33 @@ static void verify_params(void)
 		pr_warn("%s: 'exit_sweep_ms' value is invalid, setupping exit_sweep_ms=%u\n",
 			MODULE_NAME, exit_sweep_ms);
 	}
+
+	// GC params are 0644: they are read again on every run, but
+	// validated here at load time (gc_interval_ms=0 disables the periodic run)
+	if (gc_interval_ms &&
+	    (gc_interval_ms < 100 || gc_interval_ms > 3600000)) {
+		gc_interval_ms = max(gc_interval_ms, 100u);
+		gc_interval_ms = min(gc_interval_ms, 3600000u);
+
+		pr_warn("%s: 'gc_interval_ms' value is invalid, setupping gc_interval_ms=%u\n",
+			MODULE_NAME, gc_interval_ms);
+	}
+
+	if (gc_min_gap_ms < 100 || gc_min_gap_ms > 600000) {
+		gc_min_gap_ms = max(gc_min_gap_ms, 100u);
+		gc_min_gap_ms = min(gc_min_gap_ms, 600000u);
+
+		pr_warn("%s: 'gc_min_gap_ms' value is invalid, setupping gc_min_gap_ms=%u\n",
+			MODULE_NAME, gc_min_gap_ms);
+	}
+
+	if (gc_stale_ms < 1000 || gc_stale_ms > 3600000) {
+		gc_stale_ms = max(gc_stale_ms, 1000u);
+		gc_stale_ms = min(gc_stale_ms, 3600000u);
+
+		pr_warn("%s: 'gc_stale_ms' value is invalid, setupping gc_stale_ms=%u\n",
+			MODULE_NAME, gc_stale_ms);
+	}
 }
 
 // allocations
@@ -2089,11 +2382,12 @@ static int start_workers(int *errors)
 	INIT_WORK(&process_work_load_segment, process_load_segment);
 	INIT_DELAYED_WORK(&process_work_exit, process_exit_requests);
 	INIT_DELAYED_WORK(&process_work_sweep, process_exit_sweep);
+	INIT_DELAYED_WORK(&process_work_gc, process_gc);
 
 	if (!process_work_events_delayed.work.func ||
 	    !process_work_events_filled.func || !process_work_segments.func ||
 	    !process_work_load_segment.func || !process_work_exit.work.func ||
-	    !process_work_sweep.work.func) {
+	    !process_work_sweep.work.func || !process_work_gc.work.func) {
 		pr_err("%s: failed create workers\n", MODULE_NAME);
 		*errors |= EWORKERS;
 		return 1;
@@ -2105,6 +2399,15 @@ static int start_workers(int *errors)
 	if (exit_sweep_ms)
 		queue_delayed_work(pw_wq, &process_work_sweep,
 				   msecs_to_jiffies(exit_sweep_ms));
+
+	gc_limit_eff =
+		gc_limit_bytes ?
+			gc_limit_bytes :
+			(unsigned long)atomic_long_read(&allocated_bytes) +
+				GC_AUTO_MARGIN;
+	atomic64_set(&gc_last_ns, 0);
+	WRITE_ONCE(gc_ready, true);
+	gc_rearm();
 
 	return 0;
 }
@@ -2204,6 +2507,8 @@ static int handle_errors(int errors, int *returns)
 	if (errors) {
 		cancel_delayed_work_sync(&process_work_exit);
 		cancel_delayed_work_sync(&process_work_sweep);
+		WRITE_ONCE(gc_ready, false);
+		cancel_delayed_work_sync(&process_work_gc);
 		cancel_delayed_work_sync(&process_work_events_delayed);
 		cancel_work_sync(&process_work_events_filled);
 		cancel_work_sync(&process_work_segments);
@@ -2295,6 +2600,8 @@ static void __exit pw_exit(void)
 	if (pw_wq) {
 		cancel_delayed_work_sync(&process_work_exit);
 		cancel_delayed_work_sync(&process_work_sweep);
+		WRITE_ONCE(gc_ready, false);
+		cancel_delayed_work_sync(&process_work_gc);
 		cancel_delayed_work_sync(&process_work_events_delayed);
 		cancel_work_sync(&process_work_events_filled);
 		cancel_work_sync(&process_work_segments);
