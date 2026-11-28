@@ -86,6 +86,14 @@ MODULE_PARM_DESC(
 	active,
 	"Bit set to define if feature are active (segments_load, segments_count, process_count and events_file) (default 00001111)");
 
+/* Period (ms) of the safety sweep that looks for dead processes
+* (0 = disabled; the do_exit kprobe still works) */
+static unsigned int exit_sweep_ms = 5000;
+module_param(exit_sweep_ms, uint, 0444);
+MODULE_PARM_DESC(
+	exit_sweep_ms,
+	"Period of the dead-process sweep in ms, 0 disables it (default 5000)");
+
 // ----------------- constants & helpers -----------------
 
 // module
@@ -107,6 +115,13 @@ static struct proc_dir_entry *proc_entry = NULL;
 #define ID_IS_PFN_FLAG (1ULL << 63)
 
 #define ANCHOR_FILTER_BITS 16
+
+/* grace time between a do_exit hit and the check of the process state: the
+* exiting thread has not decremented signal->live yet when the kprobe fires */
+#define EXIT_GRACE_MS 100
+
+/* max tgids purged in a single pass over the tables */
+#define PURGE_BATCH 64
 
 // ----------------- enums & structs -----------------
 
@@ -174,6 +189,7 @@ struct processor_count {
 	pid_t tgid;
 	atomic64_t total;
 	atomic64_t dropped;
+	u64 last_update_ns;
 };
 
 struct segment_pages {
@@ -193,6 +209,36 @@ struct load_segment {
 	struct llist_node node;
 	pid_t tgid;
 	u64 page;
+};
+
+/* request queued by the do_exit kprobe */
+struct exit_request {
+	struct llist_node node;
+	pid_t tgid;
+};
+
+/* summary of a finished process, shown in /proc "# exited" */
+struct exited_record {
+	pid_t tgid;
+	unsigned int threads;
+	u64 total;
+	u64 dropped;
+	u64 ts_ns;
+	char comm[TASK_COMM_LEN];
+};
+
+/* batch of dead tgids + per tgid accumulators for the summary.
+* Only used inside pw_wq (single thread), so a static instance is safe. */
+struct dead_set {
+	unsigned int n;
+	pid_t tgid[PURGE_BATCH];
+	unsigned int threads[PURGE_BATCH];
+	u64 total[PURGE_BATCH];
+	u64 dropped[PURGE_BATCH];
+	// sweep cache (direct mapped): tgid -> is dead
+	pid_t cache_tgid[PURGE_BATCH];
+	bool cache_dead[PURGE_BATCH];
+	bool cache_valid[PURGE_BATCH];
 };
 
 struct heap_pair_entry {
@@ -234,6 +280,12 @@ static struct heap_pair heap;
 /* queue: struct object */
 static LLIST_HEAD(load_segment_requests);
 
+/* queue of tgids whose last thread entered do_exit */
+static LLIST_HEAD(exit_requests);
+
+/* working set of the purge (pw_wq only) */
+static struct dead_set purge_set;
+
 // stats
 static atomic64_t stat_events = ATOMIC64_INIT(0);
 static atomic64_t stat_dropped = ATOMIC64_INIT(0);
@@ -248,8 +300,24 @@ static atomic64_t stat_segments_loaded = ATOMIC64_INIT(0);
 static atomic_long_t allocated_bytes = ATOMIC_LONG_INIT(0);
 static atomic_long_t allocated_count = ATOMIC_LONG_INIT(0);
 
+// live entries per table (stat_pairs/stat_segments are cumulative)
+static atomic64_t stat_pairs_live = ATOMIC64_INIT(0);
+static atomic64_t stat_processors_live = ATOMIC64_INIT(0);
+static atomic64_t stat_segments_live = ATOMIC64_INIT(0);
+
+// process exit handling stats
+static atomic64_t stat_exit_events = ATOMIC64_INIT(0);
+static atomic64_t stat_purged_procs = ATOMIC64_INIT(0);
+static atomic64_t stat_purged_pairs = ATOMIC64_INIT(0);
+static atomic64_t stat_purged_segments = ATOMIC64_INIT(0);
+static atomic64_t stat_purged_processors = ATOMIC64_INIT(0);
+static atomic64_t stat_purged_events = ATOMIC64_INIT(0);
+
 // workqueue for processing window
 static struct workqueue_struct *pw_wq;
+// exit work (grace period after do_exit) and periodic sweep
+static struct delayed_work process_work_exit;
+static struct delayed_work process_work_sweep;
 static struct delayed_work process_work_events_delayed;
 static struct work_struct process_work_events_filled;
 static struct work_struct process_work_segments;
@@ -729,6 +797,7 @@ static void pair_table_inc(pid_t pid, pid_t tgid, u64 a, u64 b)
 
 	spin_unlock(&pairs_locks[li]);
 	atomic64_inc(&stat_pairs);
+	atomic64_inc(&stat_pairs_live);
 }
 
 /* pair_table: free */
@@ -784,6 +853,7 @@ static void processors_table_inc(pid_t pid, pid_t tgid, u64 page, bool dropped)
 	entry->tgid = tgid;
 	atomic64_set(&entry->total, 1);
 	atomic64_set(&entry->dropped, dropped);
+	atomic64_inc(&stat_processors_live);
 
 	hash_add(processors_table, &entry->node, h32);
 
@@ -870,6 +940,7 @@ static void segments_table_inc(pid_t pid, pid_t tgid, u64 id, u64 page)
 	entry->last_update_ns = ktime_get_ns();
 	entry->last_load_ns = 0;
 	atomic64_inc(&stat_segments);
+	atomic64_inc(&stat_segments_live);
 
 	hash_add(segments_table, &entry->node, h32);
 	anchor_filter_set(tgid, id);
@@ -1276,10 +1347,358 @@ static void process_load_segment(struct work_struct *work)
 	}
 }
 
+// ---------------- finished processes ----------------
+
+/* exit: free requests that were not consumed */
+static void free_exit_requests(void)
+{
+	struct llist_node *node = llist_del_all(&exit_requests);
+
+	while (node) {
+		struct exit_request *req;
+		struct llist_node *next = node->next;
+
+		req = llist_entry(node, struct exit_request, node);
+		deallocation(req);
+		node = next;
+	}
+}
+
+/* exit: index of tgid in the set, or -1 */
+static int dead_set_index(const struct dead_set *set, pid_t tgid)
+{
+	unsigned int i;
+
+	for (i = 0; i < set->n; i++)
+		if (set->tgid[i] == tgid)
+			return i;
+
+	return -1;
+}
+
+/*
+* exit: true when every thread of the group already left do_exit
+* (signal->live == 0) or when the pid does not exist anymore.
+* A zombie leader with live threads is NOT dead. No refs are taken.
+*/
+static bool tgid_is_dead(pid_t tgid)
+{
+	struct pid *pid;
+	struct task_struct *task;
+	struct signal_struct *sig;
+	bool dead;
+
+	rcu_read_lock();
+	pid = find_pid_ns(tgid, &init_pid_ns);
+	task = pid ? pid_task(pid, PIDTYPE_TGID) : NULL;
+	sig = task ? READ_ONCE(task->signal) : NULL;
+	dead = !sig || atomic_read(&sig->live) == 0;
+	rcu_read_unlock();
+
+	return dead;
+}
+
+/* exit: drop events of dead processes from the per-cpu buffers.
+* Slots are only invalidated (pid=0, id=0): head and count are NOT touched.
+* snapshot_percpu_buffer skips invalid slots and, since they are still inside
+* its [head - count, head) window, takes them out of 'count' when it drains. */
+static void purge_percpu_buffers(struct dead_set *set)
+{
+	const unsigned int chunk = 256;
+	unsigned long flags;
+	unsigned int i, from;
+	int cpu;
+
+	if (!pcpu_bufs)
+		return;
+
+	for_each_possible_cpu(cpu) {
+		struct recent_buf *rb = per_cpu_ptr(pcpu_bufs, cpu);
+
+		if (!rb->buf)
+			continue;
+
+		// short critical sections: the kprobe of this cpu spins on rb->lock
+		for (from = 0; from < buf_len; from += chunk) {
+			unsigned int to = min(from + chunk, buf_len);
+
+			spin_lock_irqsave(&rb->lock, flags);
+			for (i = from; i < to; i++) {
+				struct page_event *ev = &rb->buf[i];
+
+				if (ev->pid &&
+				    dead_set_index(set, ev->tgid) >= 0) {
+					ev->pid = 0;
+					ev->id = 0;
+					atomic64_inc(&stat_purged_events);
+				}
+			}
+			spin_unlock_irqrestore(&rb->lock, flags);
+		}
+
+		cond_resched();
+	}
+}
+
+/* exit: remove pairs of dead processes */
+static void purge_pair_table(struct dead_set *set)
+{
+	struct pair_entry *entry;
+	struct hlist_node *tmp;
+	unsigned int bkt;
+
+	if (!pairs_locks)
+		return;
+
+	for (bkt = 0; bkt < HASH_SIZE(pair_table); bkt++) {
+		unsigned int li = lock_index_for_bucket(bkt);
+
+		spin_lock(&pairs_locks[li]);
+		hlist_for_each_entry_safe(entry, tmp, &pair_table[bkt], node) {
+			if (dead_set_index(set, entry->key.tgid) < 0)
+				continue;
+
+			hash_del(&entry->node);
+			deallocation(entry);
+			atomic64_dec(&stat_pairs_live);
+			atomic64_inc(&stat_purged_pairs);
+		}
+		spin_unlock(&pairs_locks[li]);
+
+		if (!(bkt & 63))
+			cond_resched();
+	}
+}
+
+/* exit: remove segments of dead processes */
+static void purge_segments_table(struct dead_set *set)
+{
+	struct segment_pages *entry;
+	struct hlist_node *tmp;
+	unsigned int bkt;
+
+	if (!segments_locks)
+		return;
+
+	for (bkt = 0; bkt < HASH_SIZE(segments_table); bkt++) {
+		unsigned int li = lock_index_for_bucket(bkt);
+
+		spin_lock(&segments_locks[li]);
+		hlist_for_each_entry_safe(entry, tmp, &segments_table[bkt],
+					  node) {
+			if (dead_set_index(set, entry->tgid) < 0)
+				continue;
+
+			// keeps stat_segments_loaded coherent
+			mark_segment_as(entry, false);
+
+			hash_del(&entry->node);
+			deallocation(entry->pages);
+			deallocation(entry);
+			atomic64_dec(&stat_segments_live);
+			atomic64_inc(&stat_purged_segments);
+		}
+		spin_unlock(&segments_locks[li]);
+
+		if (!(bkt & 63))
+			cond_resched();
+	}
+}
+
+/* exit: remove threads of dead processes, accumulating the summary */
+static void purge_processors_table(struct dead_set *set)
+{
+	struct processor_count *entry;
+	struct hlist_node *tmp;
+	unsigned long flags;
+	unsigned int bkt;
+
+	if (!processors_locks)
+		return;
+
+	for (bkt = 0; bkt < HASH_SIZE(processors_table); bkt++) {
+		unsigned int li = lock_index_for_bucket(bkt);
+
+		spin_lock_irqsave(&processors_locks[li], flags);
+		hlist_for_each_entry_safe(entry, tmp, &processors_table[bkt],
+					  node) {
+			int idx = dead_set_index(set, entry->tgid);
+
+			if (idx < 0)
+				continue;
+
+			set->threads[idx]++;
+			set->total[idx] += atomic64_read(&entry->total);
+			set->dropped[idx] += atomic64_read(&entry->dropped);
+
+			hash_del(&entry->node);
+			deallocation(entry);
+			atomic64_dec(&stat_processors_live);
+			atomic64_inc(&stat_purged_processors);
+		}
+		spin_unlock_irqrestore(&processors_locks[li], flags);
+
+		if (!(bkt & 63))
+			cond_resched();
+	}
+}
+
+/*
+* exit: clean everything related to the tgids in the set.
+* Order matters: per-cpu buffers first so that a pending event cannot recreate
+* a pair of a process that was just purged.
+*/
+static void purge_tgids(struct dead_set *set)
+{
+	unsigned int i;
+
+	if (!set->n)
+		return;
+
+	for (i = 0; i < set->n; i++) {
+		set->threads[i] = 0;
+		set->total[i] = 0;
+		set->dropped[i] = 0;
+	}
+
+	purge_percpu_buffers(set);
+	purge_pair_table(set);
+	purge_segments_table(set);
+	purge_processors_table(set);
+
+	atomic64_add(set->n, &stat_purged_procs);
+	pr_debug("%s: purged %u finished process(es)\n", MODULE_NAME, set->n);
+
+	set->n = 0;
+}
+
+/* exit: add tgid to the set if it is dead (uses a small cache per sweep) */
+static void sweep_check_tgid(struct dead_set *set, pid_t tgid)
+{
+	unsigned int slot = (unsigned int)tgid % PURGE_BATCH;
+
+	if (set->n >= PURGE_BATCH)
+		return;
+
+	if (!set->cache_valid[slot] || set->cache_tgid[slot] != tgid) {
+		set->cache_tgid[slot] = tgid;
+		set->cache_dead[slot] = tgid_is_dead(tgid);
+		set->cache_valid[slot] = true;
+	}
+
+	if (set->cache_dead[slot] && dead_set_index(set, tgid) < 0)
+		set->tgid[set->n++] = tgid;
+}
+
+/* exit: look for dead processes in the three tables */
+static void sweep_collect(struct dead_set *set)
+{
+	struct processor_count *pc;
+	struct segment_pages *sp;
+	struct pair_entry *pe;
+	unsigned long flags;
+	unsigned int bkt;
+
+	memset(set->cache_valid, 0, sizeof(set->cache_valid));
+
+	if (processors_locks) {
+		for (bkt = 0;
+		     bkt < HASH_SIZE(processors_table) && set->n < PURGE_BATCH;
+		     bkt++) {
+			unsigned int li = lock_index_for_bucket(bkt);
+
+			spin_lock_irqsave(&processors_locks[li], flags);
+			hlist_for_each_entry(pc, &processors_table[bkt], node)
+				sweep_check_tgid(set, pc->tgid);
+			spin_unlock_irqrestore(&processors_locks[li], flags);
+		}
+	}
+
+	if (pairs_locks) {
+		for (bkt = 0;
+		     bkt < HASH_SIZE(pair_table) && set->n < PURGE_BATCH;
+		     bkt++) {
+			unsigned int li = lock_index_for_bucket(bkt);
+
+			spin_lock(&pairs_locks[li]);
+			hlist_for_each_entry(pe, &pair_table[bkt], node)
+				sweep_check_tgid(set, pe->key.tgid);
+			spin_unlock(&pairs_locks[li]);
+
+			if (!(bkt & 63))
+				cond_resched();
+		}
+	}
+
+	if (segments_locks) {
+		for (bkt = 0;
+		     bkt < HASH_SIZE(segments_table) && set->n < PURGE_BATCH;
+		     bkt++) {
+			unsigned int li = lock_index_for_bucket(bkt);
+
+			spin_lock(&segments_locks[li]);
+			hlist_for_each_entry(sp, &segments_table[bkt], node)
+				sweep_check_tgid(set, sp->tgid);
+			spin_unlock(&segments_locks[li]);
+		}
+	}
+}
+
+/* exit: worker of the do_exit kprobe, confirms and purges the requested tgids */
+static void process_exit_requests(struct work_struct *work)
+{
+	struct dead_set *set = &purge_set;
+	struct llist_node *node;
+
+	set->n = 0;
+
+	node = llist_reverse_order(llist_del_all(&exit_requests));
+	while (node) {
+		struct exit_request *req;
+		struct llist_node *next = node->next;
+
+		req = llist_entry(node, struct exit_request, node);
+
+		// not dead yet (race): the periodic sweep will catch it later
+		if (tgid_is_dead(req->tgid) &&
+		    dead_set_index(set, req->tgid) < 0) {
+			set->tgid[set->n++] = req->tgid;
+			if (set->n == PURGE_BATCH)
+				purge_tgids(set);
+		}
+
+		deallocation(req);
+		node = next;
+	}
+
+	purge_tgids(set);
+}
+
+/* exit: periodic safety net, finds processes the kprobe could not report */
+static void process_exit_sweep(struct work_struct *work)
+{
+	struct dead_set *set = &purge_set;
+	bool full;
+
+	do {
+		set->n = 0;
+		sweep_collect(set);
+		full = set->n == PURGE_BATCH;
+		purge_tgids(set);
+	} while (full);
+
+	if (pw_wq && exit_sweep_ms)
+		queue_delayed_work(pw_wq, &process_work_sweep,
+				   msecs_to_jiffies(exit_sweep_ms));
+}
+
 // ---------------- handles ----------------
 
 /* handles: function to initialize events registration */
 static int kp_pre_handler(struct kprobe *p, struct pt_regs *regs);
+
+/* handles: kprobe to detect the end of a process */
+static int kp_exit_handler(struct kprobe *p, struct pt_regs *regs);
 
 /* handles: kproble to register access */
 static struct kprobe kp_folio_mark = {
@@ -1291,6 +1710,11 @@ static struct kprobe kp_folio_mark = {
 static struct kprobe kp_handle_fault = {
 	.symbol_name = "handle_mm_fault",
 	.pre_handler = kp_pre_handler,
+};
+
+static struct kprobe kp_do_exit = {
+	.symbol_name = "do_exit",
+	.pre_handler = kp_exit_handler,
 };
 
 /*
@@ -1312,6 +1736,12 @@ static int register_my_kprobes(int *errors)
 			MODULE_NAME, ret);
 		*errors |= EKPROBES;
 	}
+	ret |= register_kprobe(&kp_do_exit);
+	if (ret) {
+		pr_warn("%s: failed to register kprobe do_exit: %d\n",
+			MODULE_NAME, ret);
+		*errors |= EKPROBES;
+	}
 	return ret;
 }
 
@@ -1322,6 +1752,7 @@ static void unregister_my_kprobes(void)
 {
 	unregister_kprobe(&kp_folio_mark);
 	unregister_kprobe(&kp_handle_fault);
+	unregister_kprobe(&kp_do_exit);
 }
 
 /* handles: function to initialize events registration */
@@ -1361,6 +1792,41 @@ static int kp_pre_handler(struct kprobe *p, struct pt_regs *regs)
 
 	push_event_to_percpu(id, type);
 #endif
+	return 0;
+}
+
+/*
+* handles: called on every do_exit. Must be tiny.
+* When the exiting thread is the last live one of its group, queue the tgid so
+* the worker confirms (after a grace time) and purges the process data.
+* Works in any window state.
+*/
+static int kp_exit_handler(struct kprobe *p, struct pt_regs *regs)
+{
+	struct exit_request *req;
+
+	if (current->flags & PF_KTHREAD)
+		return 0;
+
+	// not the last thread of the group (racy by design, the sweep covers it)
+	if (atomic_read(&current->signal->live) != 1)
+		return 0;
+
+	if (!pw_wq)
+		return 0;
+
+	req = allocation(sizeof(*req));
+	if (!req)
+		return 0;
+
+	req->tgid = current->tgid;
+	llist_add(&req->node, &exit_requests);
+	atomic64_inc(&stat_exit_events);
+
+	// queue_delayed_work keeps the first deadline when already pending
+	queue_delayed_work(pw_wq, &process_work_exit,
+			   msecs_to_jiffies(EXIT_GRACE_MS));
+
 	return 0;
 }
 
@@ -1417,6 +1883,41 @@ static int proc_show(struct seq_file *m, void *v)
 			   (long long)atomic64_read(&entryp->total),
 			   (long long)atomic64_read(&entryp->dropped));
 	}
+
+	// entries can now be removed: walk each bucket under its lock
+	for (bkt = 0; processors_locks && bkt < HASH_SIZE(processors_table);
+	     bkt++) {
+		unsigned long flags;
+		spinlock_t *lock =
+			&processors_locks[lock_index_for_bucket(bkt)];
+
+		spin_lock_irqsave(lock, flags);
+		hlist_for_each_entry(entryp, &processors_table[bkt], node) {
+			seq_printf(m,
+				   "pid=%i tgid=%i total=%lld dropped=%lld\n",
+				   (unsigned int)entryp->pid,
+				   (unsigned int)entryp->tgid,
+				   (long long)atomic64_read(&entryp->total),
+				   (long long)atomic64_read(&entryp->dropped));
+		}
+		spin_unlock_irqrestore(lock, flags);
+	}
+
+	// new sections, always after the original ones
+	seq_printf(m, "# live pairs=%lld processors=%lld segments=%lld\n",
+		   (long long)atomic64_read(&stat_pairs_live),
+		   (long long)atomic64_read(&stat_processors_live),
+		   (long long)atomic64_read(&stat_segments_live));
+
+	seq_printf(
+		m,
+		"# exit exit_events=%lld purged_procs=%lld purged_pairs=%lld purged_segments=%lld purged_processors=%lld purged_events=%lld\n",
+		(long long)atomic64_read(&stat_exit_events),
+		(long long)atomic64_read(&stat_purged_procs),
+		(long long)atomic64_read(&stat_purged_pairs),
+		(long long)atomic64_read(&stat_purged_segments),
+		(long long)atomic64_read(&stat_purged_processors),
+		(long long)atomic64_read(&stat_purged_events));
 
 	return 0;
 }
@@ -1517,6 +2018,15 @@ static void verify_params(void)
 		pr_warn("%s: 'max_report' value is invalid, setupping max_report=%d\n",
 			MODULE_NAME, max_report);
 	}
+
+	// 0 disables the sweep, otherwise keep it in a sane range
+	if (exit_sweep_ms && (exit_sweep_ms < 500 || exit_sweep_ms > 600000)) {
+		exit_sweep_ms = max(exit_sweep_ms, 500u);
+		exit_sweep_ms = min(exit_sweep_ms, 600000u);
+
+		pr_warn("%s: 'exit_sweep_ms' value is invalid, setupping exit_sweep_ms=%u\n",
+			MODULE_NAME, exit_sweep_ms);
+	}
 }
 
 // allocations
@@ -1577,10 +2087,13 @@ static int start_workers(int *errors)
 	INIT_WORK(&process_work_events_filled, process_events);
 	INIT_WORK(&process_work_segments, process_segments);
 	INIT_WORK(&process_work_load_segment, process_load_segment);
+	INIT_DELAYED_WORK(&process_work_exit, process_exit_requests);
+	INIT_DELAYED_WORK(&process_work_sweep, process_exit_sweep);
 
 	if (!process_work_events_delayed.work.func ||
 	    !process_work_events_filled.func || !process_work_segments.func ||
-	    !process_work_load_segment.func) {
+	    !process_work_load_segment.func || !process_work_exit.work.func ||
+	    !process_work_sweep.work.func) {
 		pr_err("%s: failed create workers\n", MODULE_NAME);
 		*errors |= EWORKERS;
 		return 1;
@@ -1588,6 +2101,10 @@ static int start_workers(int *errors)
 
 	if (is_active(EVENTS_DELAYED))
 		schedule_processing(process_interval_ms);
+
+	if (exit_sweep_ms)
+		queue_delayed_work(pw_wq, &process_work_sweep,
+				   msecs_to_jiffies(exit_sweep_ms));
 
 	return 0;
 }
@@ -1685,6 +2202,8 @@ static int handle_errors(int errors, int *returns)
 	errors >>= 1;
 	// has some error after EWORKERS so cancel workers
 	if (errors) {
+		cancel_delayed_work_sync(&process_work_exit);
+		cancel_delayed_work_sync(&process_work_sweep);
 		cancel_delayed_work_sync(&process_work_events_delayed);
 		cancel_work_sync(&process_work_events_filled);
 		cancel_work_sync(&process_work_segments);
@@ -1774,6 +2293,8 @@ static void __exit pw_exit(void)
 
 	// cancel work and destroy wq
 	if (pw_wq) {
+		cancel_delayed_work_sync(&process_work_exit);
+		cancel_delayed_work_sync(&process_work_sweep);
 		cancel_delayed_work_sync(&process_work_events_delayed);
 		cancel_work_sync(&process_work_events_filled);
 		cancel_work_sync(&process_work_segments);
@@ -1795,7 +2316,10 @@ static void __exit pw_exit(void)
 	heap.data = NULL;
 	heap.nr = 0;
 	heap.size = 0;
+
 	free_load_requests();
+
+	free_exit_requests();
 
 	// free tables
 	free_pair_table();
