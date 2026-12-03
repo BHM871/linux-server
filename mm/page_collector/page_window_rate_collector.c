@@ -2004,7 +2004,7 @@ static int register_my_kprobes(int *errors)
 	}
 	ret |= register_kprobe(&kp_do_exit);
 	if (ret) {
-		pr_warn("%s: failed to register kprobe do_exit: %d\n",
+		pr_warn("%s: failed to register kprobe handle_mm_fault: %d\n",
 			MODULE_NAME, ret);
 		*errors |= EKPROBES;
 	}
