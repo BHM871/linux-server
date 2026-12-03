@@ -3,6 +3,7 @@
 # Module infos
 MODULE=""
 PROCFILE=""
+ISOLATE=""
 
 # Tests infos
 WORKLOAD=0
@@ -37,21 +38,37 @@ function save_logs() {
 }
 
 function vm_value() {
-	awk -v k="$1" '$1 == k { print $2 }' /proc/vmstat
+	if [[ "$ISOLATE" != "" ]]; then
+		awk -v k="$1" '$1 == k { print $2 }' "/sys/fs/cgroup/$ISOLATE/memory.stat"
+	else
+		awk -v k="$1" '$1 == k { print $2 }' "/proc/vmstat"
+	fi
 }
 
 function mm_value() {
 	local type="$1"
 
-	local lines=$(cat "/proc/meminfo" |
-		grep -E "MemTotal|MemAvaliable|MemFree|Cached|SwapFree")
+	if [[ "$ISOLATE" != "" ]]; then
+		local max=$(cat "/sys/fs/cgroup/$ISOLATE/memory.max")
+		local used=$(cat "/sys/fs/cgroup/$ISOLATE/memory.current")
 
-	if [[ $type == "head" ]]; then
-		echo "$lines" | awk 'BEGIN { ORS="," } { sub(/:/,""); print $1 }'
-	elif [[ $type == "data" ]]; then
-		echo "$lines" | awk 'BEGIN { ORS="," } { print $2 }'
+		if [[ $type == "head" ]]; then
+			echo "MemTotal,MemUsed,MemFree"
+		elif [[ $type == "data" ]]; then
+			echo "$max,$used,$(($max - $used))"
+		fi
+	else
+		local lines=$(cat "/proc/meminfo" |
+			grep -E "MemTotal|MemAvailable|MemFree|Cached|SwapFree")
+
+		if [[ $type == "head" ]]; then
+			echo "$lines" | awk 'BEGIN { ORS="," } { sub(/:/,""); print $1 }'
+		elif [[ $type == "data" ]]; then
+			echo "$lines" | awk 'BEGIN { ORS="," } { print $2 }'
+		fi
+
+		echo ""
 	fi
-	echo ""
 }
 
 function collect_mm() {
@@ -78,6 +95,15 @@ function unload_module() {
 	rmmod "$MODULE"
 }
 
+function drop_caches() {
+	if [[ "$ISOLATE" != "" ]]; then
+		echo "5m" | sudo tee "/sys/fs/cgroup/$ISOLATE/memory.reclaim"
+	else
+		sync && echo "3" >"/proc/sys/vm/drop_caches"
+	fi
+
+}
+
 function run_patterns() {
 	local dir="$1"
 
@@ -89,7 +115,7 @@ function run_patterns() {
 	for pattern in $PATTERNS; do
 		echo "        Running $pattern"
 
-		[[ $DROP_CACHES -eq 1 ]] && sync && echo 3>"/proc/sys/vm/drop_caches"
+		[[ $DROP_CACHES -eq 1 ]] && drop_caches
 
 		local maj0 min0
 		maj0=$(vm_value pgmajfault)
@@ -173,8 +199,8 @@ function run_test() {
 
 	if [[ "$data_name" == "" ]]; then
 		echo "[x] Must define test name (Ex: \"name=test1,p1=v1,p2=v2;name=test2,p1=v3,p2=v4\")"
-		echo "[...] Passing test with params: $params"
-		return
+		echo "[x] Passing test with params: $params"
+		return 1
 	fi
 
 	if [[ "$data_name" != "normal" ]]; then
@@ -208,6 +234,7 @@ function shout() {
 
 function main() {
 	while [[ "$1" != "" ]]; do
+		is_one=0
 		case "$1" in
 		"-n" | "--notifier") NOTIFIER="$2" ;;
 		"-m" | "--module") MODULE="$2" ;;
@@ -224,30 +251,28 @@ function main() {
 		"-T" | "--warm-seconds") WARM_SECONDS="$2" ;;
 		"-t" | "--think-us") THINK_US="$2" ;;
 		"-e" | "--evict") EVICT="$2" ;;
+		"-i" | "--isolate") ISOLATE="$2" ;;
 		"-D" | "--drop")
 			DROP_CACHES=1
-			shift
-			continue
+			is_one=1
 			;;
 		"-R" | "--random-flag")
 			RANDOM_FLAG="-R"
-			shift
-			continue
+			is_one=1
 			;;
 		"-w" | "--workload")
 			WORKLOAD=1
-			shift
-			continue
+			is_one=1
 			;;
 		*) exit 1 ;;
 		esac
 
-		shift
+		[[ $is_one -eq 0 ]] && shift
 		shift
 	done
 
 	if [[ $EUID -ne 0 ]]; then
-		echo "[x] run as root (inmod, rmmod, /proc/sys/vm/drop_caches)"
+		echo "[x] run as root (inmod, rmmod, reclaim memory)"
 		exit 1
 	fi
 
@@ -291,7 +316,7 @@ function main() {
 
 	[[ "$WORKLOAD" -eq 1 ]] && python ./collect_patterns_results.py --dir "$DATADIR"
 
-	sudo chown -R adrian "$DATADIR"
+	sudo chown -R $SUDO_USER "$DATADIR"
 
 	[[ "$NOTIFIER" != "" ]] && shout
 }
