@@ -19,3 +19,9 @@ name=instant_cd200,active=90,sample_rate=20,on_ms=1000,off_ms=500,instant_cooldo
 
 # longer collection window
 name=instant_w4000,active=90,sample_rate=2,on_ms=4000,off_ms=1000
+
+# GC pratically off: no periodic run and a huge byte limit
+name=instant_nogc,active=90,sample_rate=2,on_ms=1000,off_ms=500,gc_interval_ms=0,gc_limit_bytes=4294967296
+
+# Mix of betters
+name=lazy_instant_s5_cd500,active=122,sample_rate=5,on_ms=1000,off_ms=500,instant_cooldown_ms=500
